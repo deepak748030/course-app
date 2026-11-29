@@ -1,12 +1,10 @@
 /**
  * API client for the YDU Academy server.
  *
- * Default server URL comes from `.env` (`VITE_API_URL`, falling back to
- * `https://api-ydu-server.duckdns.org`), and can also be switched instantly at runtime from
- * the Login screen or Settings (saved in `localStorage` under `ydu.admin.serverUrl`).
+ * The build-time `VITE_API_URL` is the only backend URL source for API requests,
+ * uploads, realtime connections and server-hosted media. Browser-side overrides
+ * are intentionally unsupported.
  */
-
-import { useSyncExternalStore } from 'react';
 import type {
   AdminUser,
   AnalyticsOverview,
@@ -23,152 +21,39 @@ import type {
   NotificationKind,
 } from './types';
 
-const SERVER_URL_KEY = 'ydu.admin.serverUrl.v2';
-const OLD_SERVER_URL_KEY = 'ydu.admin.serverUrl';
-
-export const DEFAULT_SERVER_URL = (
-  (import.meta.env.VITE_API_URL as string | undefined)?.trim() || 'https://api-ydu-server.duckdns.org'
-)
-  .replace(/\/+$/, '')
-  .replace(/\/api$/i, '');
-
-/** Cleans a user-typed server URL, or returns null when invalid. */
-export function normalizeServerUrl(raw?: string | null): string | null {
-  const cleaned = (raw ?? '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
-  if (!cleaned) return null;
-  return /^https?:\/\/[^\s/]+(\/[^\s]*)?$/i.test(cleaned) ? cleaned : null;
+function configuredServerUrl(raw: string | undefined): string {
+  const url = (raw ?? '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+  if (!url || !/^https?:\/\/[^\s/]+(\/[^\s]*)?$/i.test(url)) {
+    throw new Error('Configure VITE_API_URL in admin-dashboard/.env or your deployment environment with a valid http:// or https:// server URL.');
+  }
+  return url;
 }
 
-function readStoredServerUrl(): string {
-  try {
-    localStorage.removeItem(OLD_SERVER_URL_KEY);
-    const saved = normalizeServerUrl(localStorage.getItem(SERVER_URL_KEY));
-    return saved ?? DEFAULT_SERVER_URL;
-  } catch {
-    return DEFAULT_SERVER_URL;
-  }
-}
-
-let activeServerUrl = readStoredServerUrl();
-const serverUrlListeners = new Set<() => void>();
-
-/** Active backend base URL (synchronous). */
-export const getServerUrl = () => activeServerUrl;
-
-/** True when the browser has a saved override differing from VITE_API_URL. */
-export const hasCustomServerUrl = () => {
-  try {
-    const saved = normalizeServerUrl(localStorage.getItem(SERVER_URL_KEY));
-    return Boolean(saved && saved !== DEFAULT_SERVER_URL);
-  } catch {
-    return false;
-  }
-};
-
-export function onServerUrlChange(cb: () => void) {
-  serverUrlListeners.add(cb);
-  return () => {
-    serverUrlListeners.delete(cb);
-  };
-}
-
-/** React hook returning the active backend URL and re-rendering when switched. */
-export function useServerUrl(): string {
-  return useSyncExternalStore(onServerUrlChange, getServerUrl, getServerUrl);
-}
-
-/**
- * Switches the backend URL immediately in this browser (empty string resets to `DEFAULT_SERVER_URL`).
- * Throws if a non-empty URL is malformed.
- */
-export function setServerUrl(raw: string): string {
-  const trimmed = raw.trim();
-  const next = trimmed ? normalizeServerUrl(trimmed) : DEFAULT_SERVER_URL;
-  if (!next) {
-    throw new Error('Enter a valid URL starting with http:// or https://');
-  }
-  try {
-    if (!trimmed || next === DEFAULT_SERVER_URL) localStorage.removeItem(SERVER_URL_KEY);
-    else localStorage.setItem(SERVER_URL_KEY, next);
-  } catch {
-    /* storage unavailable */
-  }
-  if (next !== activeServerUrl) {
-    activeServerUrl = next;
-    serverUrlListeners.forEach((cb) => cb());
-  }
-  return activeServerUrl;
-}
-
-export interface ConnectionTestResult {
-  ok: boolean;
-  url: string;
-  db?: string;
-  latencyMs?: number;
-  error?: string;
-}
-
-/** Checks `/api/health` on any candidate server URL before switching to it. */
-export async function testServerConnection(raw: string): Promise<ConnectionTestResult> {
-  const normalized = normalizeServerUrl(raw);
-  if (!normalized) {
-    return { ok: false, url: raw.trim(), error: 'Enter a full URL starting with http:// or https://' };
-  }
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 6000);
-  const started = performance.now();
-  try {
-    const res = await fetch(`${normalized}/api/health`, { signal: controller.signal });
-    const latencyMs = Math.round(performance.now() - started);
-    let body: { ok?: boolean; db?: string; error?: string } = {};
-    try {
-      body = (await res.json()) as typeof body;
-    } catch {
-      /* non-json */
-    }
-    if (!res.ok || body.ok === false) {
-      return {
-        ok: false,
-        url: normalized,
-        db: body.db,
-        latencyMs,
-        error: body.db && body.db !== 'connected' ? `Server reachable, database status: ${body.db}` : `Server answered ${res.status}`,
-      };
-    }
-    return { ok: true, url: normalized, db: body.db ?? 'connected', latencyMs };
-  } catch (err) {
-    return {
-      ok: false,
-      url: normalized,
-      error: err instanceof DOMException && err.name === 'AbortError' ? 'Connection timed out after 6s' : 'Could not reach this server URL',
-    };
-  } finally {
-    window.clearTimeout(timer);
-  }
-}
+/** Backend base URL fixed at build time from admin-dashboard/.env. */
+export const DEFAULT_SERVER_URL = configuredServerUrl(import.meta.env.VITE_API_URL as string | undefined);
 
 /** Absolute URL for an API path such as '/admin/courses'. */
-export const apiUrl = (path: string) => `${activeServerUrl}/api${path}`;
+export const apiUrl = (path: string) => `${DEFAULT_SERVER_URL}/api${path}`;
 
 /**
- * Resolves stored media URLs against the active server URL:
- * - Relative `/uploads/...` paths prepend `getServerUrl()`.
+ * Resolves stored media URLs against the configured server URL:
+ * - Relative `/uploads/...` paths prepend `DEFAULT_SERVER_URL`.
  * - Legacy absolute `http(s)://<old-host>/uploads/(avatars|covers|banners|images)/...` URLs are also
- *   remapped onto the active server so switching server URLs never breaks previously uploaded files.
+ *   remapped onto the configured server so previously uploaded files remain accessible.
  */
 export function resolveAssetUrl(url?: string | null): string {
   if (!url) return '';
   const trimmed = url.trim();
   if (!trimmed || /^(?:javascript|data|vbscript|file):/i.test(trimmed)) return '';
-  if (trimmed.startsWith('/')) return `${activeServerUrl}${trimmed}`;
+  if (trimmed.startsWith('/')) return `${DEFAULT_SERVER_URL}${trimmed}`;
   if (/^uploads\/(?:avatars|covers|banners|images)\/[\w.-]+$/i.test(trimmed)) {
-    return `${activeServerUrl}/${trimmed}`;
+    return `${DEFAULT_SERVER_URL}/${trimmed}`;
   }
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
       if (/^\/uploads\/(?:avatars|covers|banners|images)\/[\w.-]+$/i.test(parsed.pathname)) {
-        return `${activeServerUrl}${parsed.pathname}`;
+        return `${DEFAULT_SERVER_URL}${parsed.pathname}`;
       }
     } catch {
       /* return raw */

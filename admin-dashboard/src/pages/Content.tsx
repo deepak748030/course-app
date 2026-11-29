@@ -1,6 +1,6 @@
 import { ArrowDown, ArrowUp, Copy, ExternalLink, FileText, HelpCircle, Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, useServerUrl } from '../api/client';
+import { api, DEFAULT_SERVER_URL } from '../api/client';
 import type { AppSettings, ContentDefaults, FaqEntry, LegalDocEntry, LegalSectionEntry } from '../api/types';
 import { Button, Card, CardHeader, Field, FormSkeleton, Input, Skeleton, Textarea, useToast } from '../components/ui';
 import { BUILT_IN_CONTENT } from '../data/builtInContent';
@@ -138,7 +138,7 @@ function cleanDoc(key: DocKey, doc: LegalDocEntry): LegalDocEntry {
 
 export default function Content() {
   const toast = useToast();
-  const serverUrl = useServerUrl();
+  const serverUrl = DEFAULT_SERVER_URL;
   const [defaults, setDefaults] = useState<ContentDefaults>(EMPTY_DEFAULTS);
   const [saved, setSaved] = useState<ContentState | null>(null);
   const [draft, setDraft] = useState<ContentState | null>(null);
