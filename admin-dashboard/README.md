@@ -38,12 +38,13 @@ npm install
 npm run dev        # http://localhost:5173
 ```
 
-The server URL comes only from `.env`: set `VITE_API_URL` to your backend
-(`http://localhost:5000` by default, or a deployed backend such as
-`VITE_API_URL=https://api.example.com`) and restart the dev server — every API
-request and the realtime socket go straight there, and the dashboard itself can
-be hosted anywhere. The server must allow this origin via its `CORS_ORIGIN`
-setting (defaults to `*`).
+The dashboard backend is fixed to `VITE_API_URL` from `.env` (or the deployment
+environment). API requests, uploads, realtime, media and policy links all use
+that build-time value. There is no server switcher in Login or Settings, and
+browser-stored URL overrides are ignored. To change the backend, update
+`VITE_API_URL` and restart the dev server or rebuild/redeploy the dashboard.
+The server must allow this dashboard's origin via its `CORS_ORIGIN` setting
+(defaults to `*`).
 
 Sign in with the admin account created by `npm run seed` in the server workspace —
 the credential values are defined there, not shown in this dashboard.

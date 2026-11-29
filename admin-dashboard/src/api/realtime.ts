@@ -15,7 +15,7 @@
  */
 import { io, type Socket } from 'socket.io-client';
 import { useEffect, useState } from 'react';
-import { getServerUrl, getToken, onServerUrlChange } from './client';
+import { DEFAULT_SERVER_URL, getToken } from './client';
 
 export type RealtimeEvent =
   | 'order.created'
@@ -103,20 +103,13 @@ function wire(socketInstance: Socket) {
   }
 }
 
-// Reconnect immediately if the admin switches backend servers from Settings.
-onServerUrlChange(() => {
-  if (!socket) return;
-  disconnectRealtime();
-  connectRealtime();
-});
-
 /** Called once the admin is signed in and the dashboard talks to a real server. */
 export function connectRealtime() {
   if (socket) return;
   const token = getToken();
   if (!token) return;
 
-  socket = io(getServerUrl(), {
+  socket = io(DEFAULT_SERVER_URL, {
     path: '/socket.io',
     auth: { token },
     transports: ['websocket', 'polling'],
