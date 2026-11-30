@@ -28,7 +28,6 @@ import {
 
 type FormState = {
   title: string;
-  slug: string;
   promise: string;
   description: string;
   coverUrl: string;
@@ -48,7 +47,6 @@ type FormState = {
 
 const emptyForm: FormState = {
   title: '',
-  slug: '',
   promise: '',
   description: '',
   coverUrl: '',
@@ -69,7 +67,6 @@ const emptyForm: FormState = {
 function formFromCourse(course: Course): FormState {
   return {
     title: course.title,
-    slug: course.slug,
     promise: course.promise,
     description: course.description,
     coverUrl: course.coverUrl,
@@ -92,10 +89,43 @@ function formFromCourse(course: Course): FormState {
   };
 }
 
-function payloadFromForm(form: FormState) {
+const MAX_COURSE_SLUG_LENGTH = 80;
+
+/** Generate the ASCII slug accepted by the existing server from a course title. */
+function slugFromTitle(title: string): string {
+  return title
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_COURSE_SLUG_LENGTH)
+    .replace(/-+$/g, '');
+}
+
+/** Keep generated URLs unique without exposing a slug field to admins. */
+function uniqueCourseSlug(title: string, courses: Course[], ignoredCourseId?: string): string {
+  const generated = slugFromTitle(title);
+  const base = generated.length >= 2 ? generated : 'course';
+  const existingSlugs = new Set(
+    courses
+      .filter((course) => course._id !== ignoredCourseId)
+      .map((course) => course.slug.toLowerCase())
+  );
+
+  let slug = base;
+  let suffix = 2;
+  while (existingSlugs.has(slug)) {
+    const suffixText = `-${suffix++}`;
+    slug = `${base.slice(0, MAX_COURSE_SLUG_LENGTH - suffixText.length).replace(/-+$/g, '')}${suffixText}`;
+  }
+  return slug;
+}
+
+function payloadFromForm(form: FormState, slug: string) {
   return {
     title: form.title.trim(),
-    ...(form.slug.trim() ? { slug: form.slug.trim() } : {}),
+    slug,
     promise: form.promise.trim(),
     description: form.description.trim(),
     coverUrl: form.coverUrl.trim(),
@@ -335,7 +365,14 @@ export default function Courses() {
     }
     setSaving(true);
     try {
-      const payload = payloadFromForm(form);
+      let slug: string;
+      if (editing && form.title.trim() === editing.title.trim() && editing.slug) {
+        slug = editing.slug;
+      } else {
+        const allCourses = await api.listCourses({});
+        slug = uniqueCourseSlug(form.title, allCourses, editing?._id);
+      }
+      const payload = payloadFromForm(form, slug);
       if (editing) {
         await api.updateCourse(editing._id, payload);
         toast('success', `“${payload.title}” updated`);
@@ -509,11 +546,8 @@ export default function Courses() {
         }
       >
         <div className="space-y-5">
-          <Field label="Title">
+          <Field label="Title" hint="The course link is generated automatically from the title.">
             <Input value={form.title} onChange={(e) => set('title', e.target.value)} placeholder="e.g. Milk Foundations" />
-          </Field>
-          <Field label="Slug" hint="Used in deep links. Leave empty to generate from the title.">
-            <Input value={form.slug} onChange={(e) => set('slug', e.target.value)} placeholder="milk-foundations" />
           </Field>
           <Field label="Promise" hint="One-line pitch under the title.">
             <Input value={form.promise} onChange={(e) => set('promise', e.target.value)} />
