@@ -150,18 +150,76 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
 /** Video storage status: stored locally on the server under `uploads/videos/`. */
 export const videoStorageStatus = () =>
-  request<{ configured: boolean; storage?: string; maxBytes: null; types: string[] }>('/admin/uploads/video/status');
+  request<{ configured: boolean; storage?: string; maxBytes: null; chunkBytes?: number; types: string[] }>('/admin/uploads/video/status');
 
 /**
  * Two real stages, each with its own percentage:
- *  - 'sending': the video leaving this browser for the server (XHR upload progress).
- *  - 'storing': the server moving/saving the file into `uploads/videos/`.
+ *  - 'sending': the video leaving this browser for the server, one acknowledged chunk at a time.
+ *  - 'storing': the server moving/saving the assembled file into `uploads/videos/`.
  */
 export type VideoUploadProgress = { stage: 'sending' | 'storing'; percent: number };
 
+const MAX_VIDEO_UPLOAD_CHUNK_BYTES = 1_000_000;
+
+function sendVideoChunk(
+  uploadId: string,
+  file: File,
+  offset: number,
+  chunkBytes: number,
+  token: string | null,
+  onProgress: (progress: VideoUploadProgress) => void
+): Promise<void> {
+  const chunk = file.slice(offset, Math.min(file.size, offset + chunkBytes));
+  const sendOnce = () => new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.timeout = 0;
+    xhr.open('PUT', apiUrl(`/admin/uploads/video/chunks/${encodeURIComponent(uploadId)}`));
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Upload-Offset', String(offset));
+    xhr.setRequestHeader('X-Upload-Total', String(file.size));
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        const transferred = Math.min(file.size, offset + event.loaded);
+        onProgress({ stage: 'sending', percent: Math.round((transferred / file.size) * 100) });
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status === 401) unauthorizedListeners.forEach((cb) => cb());
+      let data: { error?: string; details?: unknown } = {};
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        /* a proxy may return a non-JSON error page */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else {
+        const message = xhr.status === 413
+          ? 'The video chunk was rejected by a server/proxy upload-size limit. Lower VIDEO_UPLOAD_CHUNK_BYTES or check the hosting settings.'
+          : data.error || `Video chunk upload failed (${xhr.status})`;
+        reject(new ApiError(xhr.status, message, data.details));
+      }
+    };
+    xhr.onerror = () => reject(new ApiError(
+      0,
+      'A video chunk could not reach the server. Check the network, CORS, and hosting proxy upload limits.'
+    ));
+    xhr.ontimeout = () => reject(new ApiError(0, 'A video chunk timed out before the server received it.'));
+    xhr.onabort = () => reject(new ApiError(0, 'The video chunk upload was interrupted.'));
+    xhr.send(chunk);
+  });
+
+  // If a response is lost after the server wrote a chunk, retrying the same offset is safe.
+  return sendOnce().catch((error: unknown) => {
+    if (!(error instanceof ApiError) || error.status !== 0) throw error;
+    return sendOnce();
+  });
+}
+
 /**
- * Uploads one lesson video to the server (`POST /api/admin/uploads/video`), which saves it in
- * `uploads/videos/courses/...` and resolves with the relative key the lesson stores.
+ * Uploads a lesson video as small binary requests, then asks the server to validate and store it.
+ * Resolves with the relative key that the lesson stores in `uploads/videos/courses/...`.
  */
 export async function uploadCourseVideo(
   file: File,
@@ -169,78 +227,72 @@ export async function uploadCourseVideo(
   quality: string,
   onProgress: (progress: VideoUploadProgress) => void
 ): Promise<string> {
-  const body = new FormData();
-  body.append('file', file);
-  if (courseId) body.append('courseId', courseId);
-  body.append('quality', quality);
+  if (!Number.isSafeInteger(file.size) || file.size <= 0) throw new ApiError(400, 'Choose a non-empty video file.');
 
+  const status = await videoStorageStatus();
+  const advertisedChunkBytes = status.chunkBytes;
+  const chunkBytes = typeof advertisedChunkBytes === 'number' &&
+      Number.isSafeInteger(advertisedChunkBytes) && advertisedChunkBytes > 0
+    ? Math.min(advertisedChunkBytes, MAX_VIDEO_UPLOAD_CHUNK_BYTES)
+    : MAX_VIDEO_UPLOAD_CHUNK_BYTES;
   const uploadId = crypto.randomUUID();
   const token = getToken();
+  let poll: ReturnType<typeof setInterval> | null = null;
+  let uploadStarted = false;
 
-  return new Promise<string>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    // Large videos may take a long time on mobile connections; don't apply a browser-side deadline.
-    xhr.timeout = 0;
-    let poll: ReturnType<typeof setInterval> | null = null;
-    const stopPolling = () => {
-      if (poll) clearInterval(poll);
-      poll = null;
-    };
+  try {
+    for (let offset = 0; offset < file.size;) {
+      const currentChunkBytes = Math.min(chunkBytes, file.size - offset);
+      uploadStarted = true;
+      await sendVideoChunk(uploadId, file, offset, currentChunkBytes, token, onProgress);
+      offset += currentChunkBytes;
+      onProgress({ stage: 'sending', percent: Math.round((offset / file.size) * 100) });
+    }
 
-    xhr.open('POST', apiUrl('/admin/uploads/video'));
-    xhr.setRequestHeader('X-Upload-Id', uploadId);
-    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress({ stage: 'sending', percent: Math.round((event.loaded / event.total) * 100) });
-    };
-    xhr.upload.onload = () => {
-      onProgress({ stage: 'storing', percent: 0 });
-      poll = setInterval(async () => {
-        try {
-          const res = await fetch(apiUrl(`/admin/uploads/video/progress/${uploadId}`), {
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-          });
-          if (!res.ok) return;
-          const entry = (await res.json()) as { stage: string; sent?: number; total?: number };
-          if (entry.stage === 'storing' && entry.total) {
-            onProgress({ stage: 'storing', percent: Math.min(100, Math.round(((entry.sent ?? 0) / entry.total) * 100)) });
-          } else if (entry.stage === 'done') {
-            onProgress({ stage: 'storing', percent: 100 });
-          }
-        } catch {
-          /* a missed poll is retried on the next tick */
-        }
-      }, 400);
-    };
-    xhr.onload = () => {
-      stopPolling();
-      if (xhr.status === 401) {
-        unauthorizedListeners.forEach((cb) => cb());
-      }
-      let data: { key?: string; error?: string } = {};
+    onProgress({ stage: 'storing', percent: 0 });
+    poll = setInterval(async () => {
       try {
-        data = JSON.parse(xhr.responseText || '{}');
+        const res = await fetch(apiUrl(`/admin/uploads/video/progress/${uploadId}`), {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!res.ok) return;
+        const entry = (await res.json()) as { stage: string; sent?: number; total?: number };
+        if (entry.stage === 'storing' && entry.total) {
+          onProgress({ stage: 'storing', percent: Math.min(100, Math.round(((entry.sent ?? 0) / entry.total) * 100)) });
+        } else if (entry.stage === 'done') {
+          onProgress({ stage: 'storing', percent: 100 });
+        }
       } catch {
-        /* not json */
+        /* a missed poll is retried on the next tick */
       }
-      if (xhr.status >= 200 && xhr.status < 300 && data.key) resolve(data.key);
-      else reject(new ApiError(xhr.status, data.error || `Video upload failed (${xhr.status})`));
-    };
-    xhr.onerror = () => {
-      stopPolling();
-      reject(
-        new ApiError(
-          0,
-          'The video upload connection was interrupted. Check the network, CORS, and any upload-size or timeout limits set by the hosting proxy.'
-        )
-      );
-    };
-    xhr.ontimeout = () => {
-      stopPolling();
-      reject(new ApiError(0, 'The video upload timed out before the server finished receiving it.'));
-    };
-    xhr.send(body);
-  });
+    }, 400);
+
+    const result = await request<{ key: string }>('/admin/uploads/video/complete', {
+      method: 'POST',
+      body: {
+        uploadId,
+        fileName: file.name,
+        contentType: file.type,
+        ...(courseId ? { courseId } : {}),
+        quality,
+        size: file.size,
+      },
+    });
+    if (!result.key) throw new ApiError(500, 'The server did not return a stored video key.');
+    onProgress({ stage: 'storing', percent: 100 });
+    return result.key;
+  } catch (error) {
+    if (uploadStarted) {
+      // Best effort: remove partial chunks after errors; the server also prunes stale temp files.
+      void fetch(apiUrl(`/admin/uploads/video/chunks/${encodeURIComponent(uploadId)}`), {
+        method: 'DELETE',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      }).catch(() => {});
+    }
+    throw error;
+  } finally {
+    if (poll) clearInterval(poll);
+  }
 }
 
 /**

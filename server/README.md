@@ -205,14 +205,21 @@ in `server/.env` to a persistent disk path in production).
 - **Images** (`POST /api/uploads`, multipart field `file`, ≤ 8 MB): validated by MIME type and file
   magic bytes, saved under `uploads/<folder>/`, and returned as a relative `/uploads/...` path so
   changing the server domain or port never breaks stored images. Served from `GET /uploads/*`.
-- **Course videos** (`POST /api/admin/uploads/video`, multipart field `file`): streamed to disk in
-  `uploads/.tmp` and moved to `uploads/videos/courses/<courseId>/...`. The application has no fixed
-  per-video size cap, and the API permits long-running uploads. Available disk space and any
-  reverse-proxy/hosting upload-size or request-duration limits still apply. Direct requests to
-  `/uploads/videos/*` are blocked (`403`); enrolled learners (or free-preview lessons) obtain a
-  signed playback link pointing to `GET /api/videos/stream?key=...&exp=...&sig=...` with full
-  HTTP Range (`206 Partial Content`) seeking support. When lessons or courses are updated/deleted,
-  unreferenced video files are cleaned up automatically.
+- **Course videos** are sent by the admin dashboard as sequential raw chunks (`PUT
+  /api/admin/uploads/video/chunks/:uploadId`, up to 1,000,000 bytes per request by default), then
+  finalized with `POST /api/admin/uploads/video/complete`. Set `VIDEO_UPLOAD_CHUNK_BYTES` in the
+  server environment to a smaller positive value if the hosting proxy's per-request limit is lower;
+  the dashboard reads the active chunk size from the video status endpoint. The server assembles
+  the chunks in `uploads/.tmp`, validates the video and moves it to
+  `uploads/videos/courses/<courseId>/...`.
+  The application has no fixed per-video size cap; chunking lowers the size of each HTTP request,
+  but available disk space and any proxy/hosting per-request size or timeout limits still apply.
+  All chunks for one upload must reach the same server instance or a shared `UPLOAD_DIR` volume.
+  Direct requests to `/uploads/videos/*` are blocked (`403`); enrolled learners (or free-preview
+  lessons) obtain a signed playback link pointing to
+  `GET /api/videos/stream?key=...&exp=...&sig=...` with full HTTP Range (`206 Partial Content`)
+  seeking support. When lessons or courses are updated/deleted, unreferenced video files are
+  cleaned up automatically; abandoned temporary uploads are pruned after 24 hours.
 
 ## Analytics & recommendations
 
@@ -255,9 +262,14 @@ src/
 
 No external bucket credentials are required. You can optionally set `UPLOAD_DIR` in `server/.env`
 (defaults to `server/uploads`; in production point it to a mounted persistent disk so uploaded
-images and videos survive redeploys). There is no application-level video-size setting. A proxy or
-hosting provider can still impose its own request-body or timeout limits, and uploads need enough
-free space on the configured disk.
+images and videos survive redeploys). There is no application-level video-size setting. Chunked
+uploads use requests of at most 1,000,000 bytes, but a proxy or hosting provider can still impose
+its own per-request body/time limit, and the configured disk needs enough free space for the full
+video while it is being uploaded. If the server runs multiple replicas, route one upload to the same
+instance or use storage shared by all replicas.
 
-Check `GET /api/admin/uploads/video/status` in an admin session for the active storage and supported
-formats (`"configured": true, "storage": "local", "maxBytes": null`).
+Check `GET /api/admin/uploads/video/status` in an admin session for the application-side settings
+(for example, `"storage": "local", "maxBytes": null, "chunkBytes": 1000000`). `maxBytes: null`
+means the app has no per-video cap; this endpoint cannot discover the hosting proxy's limit. Check
+the hosting provider's proxy/service settings and request logs for that value (the exact screen
+varies by provider).
