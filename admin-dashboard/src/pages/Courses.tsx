@@ -665,7 +665,6 @@ export default function Courses() {
             <div className="mb-2 flex items-center justify-between gap-3">
               <div>
                 <h4 className="text-sm font-semibold">Lessons</h4>
-                <p className="text-xs text-subtle">Video uploads are chunked; the active chunk size is in /api/admin/uploads/video/status. Proxy limits are set by hosting.</p>
               </div>
               <Button size="sm" variant="outline" icon={Plus} onClick={lessonOps.add}>Add lesson</Button>
             </div>
