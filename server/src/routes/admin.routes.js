@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import { Router } from 'express';
+import path from 'node:path';
+import express, { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import * as account from '../controllers/admin/account.controller.js';
@@ -43,6 +44,13 @@ const analyticsDaysQuery = z.object({ days: z.coerce.number().int().min(7).max(3
 router.get('/analytics/overview', validateQuery(analyticsDaysQuery), analyticsOverview);
 
 // ---------- course videos (local server storage in uploads/videos/) -----------
+// Each request stays small enough for common hosting/reverse-proxy body limits.
+const DEFAULT_VIDEO_UPLOAD_CHUNK_BYTES = 1_000_000;
+const configuredVideoChunkBytes = Number(process.env.VIDEO_UPLOAD_CHUNK_BYTES || DEFAULT_VIDEO_UPLOAD_CHUNK_BYTES);
+const VIDEO_UPLOAD_CHUNK_BYTES = Number.isSafeInteger(configuredVideoChunkBytes) && configuredVideoChunkBytes > 0
+  ? Math.min(configuredVideoChunkBytes, DEFAULT_VIDEO_UPLOAD_CHUNK_BYTES)
+  : DEFAULT_VIDEO_UPLOAD_CHUNK_BYTES;
+
 /** Storage-stage progress of one upload; the admin polls it while the file is saved. */
 router.get('/uploads/video/progress/:id', (req, res) => {
   const entry = /^[\w-]{8,64}$/.test(req.params.id) ? getUploadProgress(req.params.id) : null;
@@ -54,6 +62,7 @@ router.get('/uploads/video/status', (_req, res) => {
     configured: videoStorageConfigured,
     storage: 'local',
     maxBytes: null,
+    chunkBytes: VIDEO_UPLOAD_CHUNK_BYTES,
     types: Object.keys(VIDEO_TYPES),
     qualities: VIDEO_QUALITIES,
   });
@@ -86,6 +95,156 @@ function handleVideoUpload(req, res, next) {
     return next(err instanceof HttpError ? err : new HttpError(400, err.message || 'Upload failed'));
   });
 }
+
+// Each request is capped at 1 MB; the full video is assembled on disk.
+const videoChunkBody = express.raw({ type: 'application/octet-stream', limit: VIDEO_UPLOAD_CHUNK_BYTES });
+const completeVideoUploadSchema = z.object({
+  uploadId: z.string().regex(/^[\w-]{8,64}$/),
+  fileName: z.string().trim().min(1).max(255),
+  contentType: z.enum(['video/mp4', 'video/webm', 'video/quicktime']),
+  courseId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
+  quality: z.enum(VIDEO_QUALITIES),
+  size: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+});
+
+const videoChunkWriteQueues = new Map();
+
+async function withVideoChunkWriteLock(uploadId, writeChunk) {
+  const previous = videoChunkWriteQueues.get(uploadId) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const current = previous.catch(() => {}).then(() => gate);
+  videoChunkWriteQueues.set(uploadId, current);
+  await previous.catch(() => {});
+  try {
+    return await writeChunk();
+  } finally {
+    release();
+    if (videoChunkWriteQueues.get(uploadId) === current) videoChunkWriteQueues.delete(uploadId);
+  }
+}
+
+/** Receives one sequential binary chunk, writing it at its declared offset in the temp video. */
+router.put(
+  '/uploads/video/chunks/:uploadId',
+  (req, _res, next) => {
+    req.setTimeout(0);
+    next();
+  },
+  videoChunkBody,
+  asyncHandler(async (req, res) => {
+    const { uploadId } = req.params;
+    if (!/^[\w-]{8,64}$/.test(uploadId)) throw new HttpError(400, 'Invalid video upload id');
+
+    const offset = Number(req.get('X-Upload-Offset'));
+    const total = Number(req.get('X-Upload-Total'));
+    const chunk = req.body;
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(total) || total < 1) {
+      throw new HttpError(400, 'Invalid video chunk offset or total size');
+    }
+    if (!Buffer.isBuffer(chunk) || chunk.length < 1 || chunk.length > VIDEO_UPLOAD_CHUNK_BYTES) {
+      throw new HttpError(400, `Video chunks must be between 1 byte and ${VIDEO_UPLOAD_CHUNK_BYTES} bytes`);
+    }
+    const nextOffset = offset + chunk.length;
+    if (!Number.isSafeInteger(nextOffset) || nextOffset > total) {
+      throw new HttpError(400, 'Video chunk exceeds the declared file size');
+    }
+
+    const received = await withVideoChunkWriteLock(uploadId, async () => {
+      await fs.promises.mkdir(VIDEO_TMP_DIR, { recursive: true });
+      const filePath = path.join(VIDEO_TMP_DIR, `${uploadId}.part`);
+      let handle;
+      try {
+        handle = await fs.promises.open(filePath, 'r+');
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+        if (offset !== 0) throw new HttpError(409, 'The previous video chunks are missing; restart the upload.');
+        try {
+          handle = await fs.promises.open(filePath, 'wx+');
+        } catch (createErr) {
+          if (createErr?.code !== 'EEXIST') throw createErr;
+          handle = await fs.promises.open(filePath, 'r+');
+        }
+      }
+
+      try {
+        const currentSize = (await handle.stat()).size;
+        if (currentSize > total || (currentSize !== offset && currentSize !== nextOffset)) {
+          throw new HttpError(409, 'Video chunks arrived out of order; restart the upload.');
+        }
+        if (currentSize === nextOffset) {
+          const existingChunk = Buffer.alloc(chunk.length);
+          const { bytesRead } = await handle.read(existingChunk, 0, chunk.length, offset);
+          if (bytesRead !== chunk.length || !existingChunk.equals(chunk)) {
+            throw new HttpError(409, 'A different video chunk already exists at this offset; restart the upload.');
+          }
+          return nextOffset; // safe retry after the server received a chunk but its response was lost
+        }
+
+        try {
+          let written = 0;
+          while (written < chunk.length) {
+            const result = await handle.write(chunk, written, chunk.length - written, offset + written);
+            if (result.bytesWritten < 1) throw new Error('Could not write video chunk to temporary storage');
+            written += result.bytesWritten;
+          }
+          await handle.truncate(nextOffset);
+          return nextOffset;
+        } catch (err) {
+          await handle.truncate(offset).catch(() => {});
+          throw err;
+        }
+      } finally {
+        await handle.close();
+      }
+    });
+
+    res.json({ received });
+  })
+);
+
+/** Removes an incomplete upload after a browser/network failure. */
+router.delete('/uploads/video/chunks/:uploadId', asyncHandler(async (req, res) => {
+  const { uploadId } = req.params;
+  if (!/^[\w-]{8,64}$/.test(uploadId)) throw new HttpError(400, 'Invalid video upload id');
+  await withVideoChunkWriteLock(uploadId, async () => {
+    await fs.promises.rm(path.join(VIDEO_TMP_DIR, `${uploadId}.part`), { force: true });
+  });
+  res.json({ deleted: true });
+}));
+
+/** Assembles and stores the completed chunked upload, then returns its lesson video key. */
+router.post('/uploads/video/complete', validateBody(completeVideoUploadSchema), asyncHandler(async (req, res) => {
+  const { uploadId, fileName, contentType, courseId, quality, size } = req.body;
+  const filePath = path.join(VIDEO_TMP_DIR, `${uploadId}.part`);
+  try {
+    let stat;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') throw new HttpError(404, 'Video upload chunks were not found; restart the upload.');
+      throw err;
+    }
+    if (!stat.isFile() || stat.size !== size) {
+      throw new HttpError(409, 'The complete video has not arrived; restart the upload.');
+    }
+    if (!(await isValidVideoFile(filePath, contentType))) {
+      throw new HttpError(415, 'Uploaded file does not match a valid MP4, WebM, or MOV video');
+    }
+
+    const courseKey = /^[a-f\d]{24}$/i.test(courseId || '') ? courseId : 'drafts';
+    let key;
+    try {
+      key = await storeVideo({ courseKey, filePath, fileName, contentType, size, quality, progressId: uploadId });
+    } catch (err) {
+      console.error('[uploads] could not save chunked video on server:', err?.message || err);
+      throw new HttpError(500, 'Could not save the video on the server upload folder.');
+    }
+    res.status(201).json({ key, quality, size, contentType, storage: 'local' });
+  } finally {
+    await fs.promises.rm(filePath, { force: true }).catch(() => {});
+  }
+}));
 
 /**
  * POST /api/admin/uploads/video — multipart field `file` (+ optional `courseId` & `quality`).

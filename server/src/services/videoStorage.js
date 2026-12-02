@@ -46,16 +46,31 @@ export const PLAYBACK_TTL_SECONDS = PLAYBACK_WINDOW_SECONDS;
 /** Available lesson video qualities, highest first in the admin UI. */
 export const VIDEO_QUALITIES = ['360', '480', '720', '1080'];
 
+const VIDEO_TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** Delete abandoned temp uploads after a day; this is cleanup, not a video-size limit. */
+export async function cleanupStaleVideoTempFiles() {
+  const staleBefore = Date.now() - VIDEO_TEMP_MAX_AGE_MS;
+  const entries = await fsPromises.readdir(VIDEO_TMP_DIR, { withFileTypes: true }).catch((err) => {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  });
+  await Promise.all(entries.map(async ({ name }) => {
+    const tempPath = path.join(VIDEO_TMP_DIR, name);
+    const stat = await fsPromises.stat(tempPath).catch(() => null);
+    if (stat && stat.mtimeMs < staleBefore) {
+      await fsPromises.rm(tempPath, { recursive: true, force: true }).catch(() => {});
+    }
+  }));
+}
+
 export async function ensureVideoDirs() {
   await Promise.all([
     fsPromises.mkdir(VIDEO_UPLOAD_DIR, { recursive: true }),
     fsPromises.mkdir(VIDEO_TMP_DIR, { recursive: true }),
   ]);
-  // Sweep stale temp uploads left behind if the server restarted mid-upload.
-  const stale = await fsPromises.readdir(VIDEO_TMP_DIR).catch(() => []);
-  await Promise.all(
-    stale.map((name) => fsPromises.rm(path.join(VIDEO_TMP_DIR, name), { recursive: true, force: true }).catch(() => {}))
-  );
+  // Preserve any in-progress uploads and sweep only abandoned temp files.
+  await cleanupStaleVideoTempFiles();
 }
 
 function buildVideoKey({ courseKey, fileName, contentType, quality }) {

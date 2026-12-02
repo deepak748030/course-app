@@ -23,7 +23,7 @@ import { connectRedis, disconnectRedis } from './services/cache.js';
 import { shutdownCpuPool } from './services/cpuPool.js';
 import { checkRazorpayKeys } from './services/razorpay.js';
 import { uploadDir } from './services/uploads.js';
-import { ensureVideoDirs } from './services/videoStorage.js';
+import { cleanupStaleVideoTempFiles, ensureVideoDirs } from './services/videoStorage.js';
 
 function startWorkerServer() {
   const app = express();
@@ -126,7 +126,14 @@ function startWorkerServer() {
       console.log(`[api] Health: http://localhost:${env.port}/api/health`);
       console.log(`[api] Uploads dir: ${uploadDir}`);
       console.log(`[api] Realtime: socket.io on the same port (/socket.io)`);
-      void ensureVideoDirs().catch((err) => console.error('[uploads] could not prepare upload directories:', err));
+      void ensureVideoDirs()
+        .then(() => {
+          const tempUploadSweep = setInterval(() => {
+            void cleanupStaleVideoTempFiles().catch((err) => console.error('[uploads] temp cleanup failed:', err));
+          }, 60 * 60 * 1000);
+          tempUploadSweep.unref?.();
+        })
+        .catch((err) => console.error('[uploads] could not prepare upload directories:', err));
       void checkRazorpayKeys();
     }
   });
