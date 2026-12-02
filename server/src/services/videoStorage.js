@@ -39,9 +39,6 @@ const EXT_TO_MIME = {
   '.mov': 'video/quicktime',
 };
 
-/** Largest single video accepted (default 4 GB, overridable via MAX_VIDEO_BYTES). */
-export const MAX_VIDEO_BYTES = Number(process.env.MAX_VIDEO_BYTES) || 4 * 1024 * 1024 * 1024;
-
 /** Playback links stay valid across two 6-hour windows so expo-video's URL cache keeps working. */
 const PLAYBACK_WINDOW_SECONDS = 6 * 60 * 60;
 export const PLAYBACK_TTL_SECONDS = PLAYBACK_WINDOW_SECONDS;

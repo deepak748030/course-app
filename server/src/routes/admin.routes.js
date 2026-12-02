@@ -17,7 +17,6 @@ import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { validateBody, validateParams, validateQuery } from '../middleware/validate.js';
 import { normalizeUploadUrl } from '../services/uploads.js';
 import {
-  MAX_VIDEO_BYTES,
   VIDEO_QUALITIES,
   VIDEO_TMP_DIR,
   VIDEO_TYPES,
@@ -54,7 +53,7 @@ router.get('/uploads/video/status', (_req, res) => {
   res.json({
     configured: videoStorageConfigured,
     storage: 'local',
-    maxBytes: MAX_VIDEO_BYTES,
+    maxBytes: null,
     types: Object.keys(VIDEO_TYPES),
     qualities: VIDEO_QUALITIES,
   });
@@ -70,7 +69,8 @@ const videoUpload = multer({
         .catch((err) => cb(err));
     },
   }),
-  limits: { fileSize: MAX_VIDEO_BYTES, files: 1 },
+  // No application-level file-size ceiling; Multer streams directly to disk.
+  limits: { files: 1 },
   fileFilter(_req, file, cb) {
     if (VIDEO_TYPES[file.mimetype]) cb(null, true);
     else cb(new HttpError(415, 'Only MP4, WebM or MOV videos are allowed'));
@@ -81,7 +81,7 @@ function handleVideoUpload(req, res, next) {
   videoUpload.single('file')(req, res, (err) => {
     if (!err) return next();
     if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-      return next(new HttpError(413, 'This video is larger than the 4 GB limit'));
+      return next(new HttpError(413, 'The video exceeds a file-size limit imposed by the upload server or its hosting provider.'));
     }
     return next(err instanceof HttpError ? err : new HttpError(400, err.message || 'Upload failed'));
   });

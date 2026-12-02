@@ -150,7 +150,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
 /** Video storage status: stored locally on the server under `uploads/videos/`. */
 export const videoStorageStatus = () =>
-  request<{ configured: boolean; storage?: string; maxBytes: number; types: string[] }>('/admin/uploads/video/status');
+  request<{ configured: boolean; storage?: string; maxBytes: null; types: string[] }>('/admin/uploads/video/status');
 
 /**
  * Two real stages, each with its own percentage:
@@ -179,6 +179,8 @@ export async function uploadCourseVideo(
 
   return new Promise<string>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    // Large videos may take a long time on mobile connections; don't apply a browser-side deadline.
+    xhr.timeout = 0;
     let poll: ReturnType<typeof setInterval> | null = null;
     const stopPolling = () => {
       if (poll) clearInterval(poll);
@@ -226,7 +228,16 @@ export async function uploadCourseVideo(
     };
     xhr.onerror = () => {
       stopPolling();
-      reject(new ApiError(0, 'Could not reach the server for the video upload.'));
+      reject(
+        new ApiError(
+          0,
+          'The video upload connection was interrupted. Check the network, CORS, and any upload-size or timeout limits set by the hosting proxy.'
+        )
+      );
+    };
+    xhr.ontimeout = () => {
+      stopPolling();
+      reject(new ApiError(0, 'The video upload timed out before the server finished receiving it.'));
     };
     xhr.send(body);
   });
