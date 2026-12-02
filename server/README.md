@@ -205,8 +205,10 @@ in `server/.env` to a persistent disk path in production).
 - **Images** (`POST /api/uploads`, multipart field `file`, ≤ 8 MB): validated by MIME type and file
   magic bytes, saved under `uploads/<folder>/`, and returned as a relative `/uploads/...` path so
   changing the server domain or port never breaks stored images. Served from `GET /uploads/*`.
-- **Course videos** (`POST /api/admin/uploads/video`, multipart field `file`, ≤ 4 GB): staged in
-  `uploads/.tmp` and moved to `uploads/videos/courses/<courseId>/...`. Direct requests to
+- **Course videos** (`POST /api/admin/uploads/video`, multipart field `file`): streamed to disk in
+  `uploads/.tmp` and moved to `uploads/videos/courses/<courseId>/...`. The application has no fixed
+  per-video size cap, and the API permits long-running uploads. Available disk space and any
+  reverse-proxy/hosting upload-size or request-duration limits still apply. Direct requests to
   `/uploads/videos/*` are blocked (`403`); enrolled learners (or free-preview lessons) obtain a
   signed playback link pointing to `GET /api/videos/stream?key=...&exp=...&sig=...` with full
   HTTP Range (`206 Partial Content`) seeking support. When lessons or courses are updated/deleted,
@@ -251,11 +253,11 @@ src/
 
 ## Video storage environment options
 
-No external bucket credentials are required. You can optionally set:
+No external bucket credentials are required. You can optionally set `UPLOAD_DIR` in `server/.env`
+(defaults to `server/uploads`; in production point it to a mounted persistent disk so uploaded
+images and videos survive redeploys). There is no application-level video-size setting. A proxy or
+hosting provider can still impose its own request-body or timeout limits, and uploads need enough
+free space on the configured disk.
 
-- `UPLOAD_DIR` in `server/.env` (defaults to `server/uploads`; in production point it to a mounted
-  persistent disk so uploaded images and videos survive redeploys).
-- `MAX_VIDEO_BYTES` in `server/.env` (defaults to `4294967296`, 4 GB per video).
-
-Check `GET /api/admin/uploads/video/status` in an admin session to verify the active limits and
-supported formats (`"configured": true, "storage": "local"`).
+Check `GET /api/admin/uploads/video/status` in an admin session for the active storage and supported
+formats (`"configured": true, "storage": "local", "maxBytes": null`).

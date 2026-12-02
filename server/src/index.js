@@ -29,9 +29,15 @@ function startWorkerServer() {
   const app = express();
   const server = http.createServer(app);
 
+  // Large video uploads may take longer than Node's default 5-minute request timeout.
+  // req.setTimeout(0) on the upload route only disables the socket idle timer; it does not
+  // disable `server.requestTimeout`, so turn off the total-body deadline for streamed uploads.
+  // Headers still have a bounded timeout to avoid slow-header connections.
+  server.requestTimeout = 0;
+  server.headersTimeout = 66_000;
+
   // Tune HTTP Keep-Alive so reverse proxies (Caddy/Nginx/Cloudflare) reuse sockets without races.
   server.keepAliveTimeout = 65_000;
-  server.headersTimeout = 66_000;
 
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
